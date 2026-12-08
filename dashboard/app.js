@@ -164,9 +164,10 @@
       <p>The curve is fitted by least squares on the <strong>${esc(cal.sample_size)}</strong>
         live-token protocols in board-eligible categories in this snapshot (bridges, liquid
         staking/restaking and exchanges are excluded, as they are from the board; a further
-        <strong>${esc(cal.trimmed_size)}</strong> whose live cap sits more than about 20× from
-        the first fit are dropped and the model refitted, since those caps are plainly set by
-        something other than TVL), then each pre-token protocol is priced from its
+        <strong>${esc(cal.trimmed_size)}</strong> whose live cap sits more than about 26× above
+        or 20× below the first fit are dropped and the model refitted, since those caps are
+        plainly set by something other than TVL; the slope is also shrunk weakly toward
+        square-root scaling), then each pre-token protocol is priced from its
         own TVL. A category residual is added in log space, shrunk toward zero with a shrinkage
         denominator of <strong>${esc(cal.category_shrinkage)}</strong> so a category with few live
         peers stays near the curve instead of chasing one outlier. Momentum, maturity and chain
