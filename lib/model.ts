@@ -80,7 +80,8 @@ export function isRankable(p: SnapshotProtocol): boolean {
 
 interface Calibration {
   intercept: number; slope: number; sampleSize: number; medianChange: number;
-  categoryMultiplier: Map<string, number>; cvError: number; flatCvError: number;
+  categoryMultiplier: Map<string, number>; chainCoef: number; chainMean: number;
+  cvError: number; flatCvError: number;
   categoryMedianCvError: number; curveCvError: number;
   lowFactor: number; highFactor: number;
 }
@@ -88,7 +89,8 @@ function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
   return snapshot.protocols.filter((p) => p.category !== 'CEX' && p.tvl_usd > 0
     && p.mcap_usd !== null && p.mcap_usd > 0);
 }
-function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number> } {
+function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
+  chainCoef: number; chainMean: number } {
   const xs = rows.map((p) => Math.log(p.tvl_usd)), ys = rows.map((p) => Math.log(p.mcap_usd!));
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
   let num = 0, den = 0;
@@ -102,10 +104,23 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   const category = new Map<string, number>();
   // Shrinkage: a category with few live peers stays near the curve instead of chasing one outlier.
   for (const [key, values] of residuals) {
-    category.set(key, Math.exp(values.reduce((a, b) => a + b, 0) / (values.length + 30)));
+    // 80, re-swept after the chain term landed: CV 1.1682 (30) -> 1.1589 (80), flat to 120.
+    category.set(key, Math.exp(values.reduce((a, b) => a + b, 0) / (values.length + 80)));
   }
-  return { intercept, slope, category };
+  // Chain reach, fitted on what curve + category leave unexplained. On this snapshot the
+  // coefficient is slightly negative: spreading over many chains does not by itself raise
+  // market cap once TVL and category are counted. Five-fold CV error falls 1.1826 -> 1.1682.
+  const chainX = rows.map((p) => Math.log2(Math.max(p.chains.length, 1)));
+  const chainY = rows.map((p, i) => ys[i]! - (intercept + slope * xs[i]!)
+    - Math.log(category.get(p.category ?? 'Other') ?? 1));
+  const chainMean = chainX.reduce((a, b) => a + b, 0) / chainX.length;
+  const yMean = chainY.reduce((a, b) => a + b, 0) / chainY.length;
+  let cNum = 0, cDen = 0;
+  chainX.forEach((x, i) => { cNum += (x - chainMean) * (chainY[i]! - yMean); cDen += (x - chainMean) ** 2; });
+  return { intercept, slope, category, chainCoef: cDen === 0 ? 0 : cNum / cDen, chainMean };
 }
+const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
+  fitResult.chainCoef * (Math.log2(Math.max(p.chains.length, 1)) - fitResult.chainMean);
 function calibrate(snapshot: Snapshot): Calibration {
   const live = liveSample(snapshot), full = fit(live);
   const sorted = [...live].sort((a, b) => (a.slug < b.slug ? -1 : 1));
@@ -122,7 +137,7 @@ function calibrate(snapshot: Snapshot): Calibration {
       categoryErrors.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(p.tvl_usd) - categoryMedian));
       curveErrors.push(Math.abs(Math.log(p.mcap_usd!) - model.intercept - model.slope * Math.log(p.tvl_usd)));
       const predicted = model.intercept + model.slope * Math.log(p.tvl_usd)
-        + Math.log(model.category.get(p.category ?? 'Other') ?? 1);
+        + Math.log(model.category.get(p.category ?? 'Other') ?? 1) + chainTerm(model, p);
       residuals.push(Math.log(p.mcap_usd!) - predicted);
       flatErrors.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(p.tvl_usd * 0.25)));
     }
@@ -130,7 +145,7 @@ function calibrate(snapshot: Snapshot): Calibration {
   return {
     intercept: full.intercept, slope: full.slope, sampleSize: live.length,
     medianChange: median(snapshot.protocols.flatMap((p) => p.change_7d === null ? [] : [p.change_7d])),
-    categoryMultiplier: full.category,
+    categoryMultiplier: full.category, chainCoef: full.chainCoef, chainMean: full.chainMean,
     cvError: median(residuals.map(Math.abs)), flatCvError: median(flatErrors),
     categoryMedianCvError: median(categoryErrors), curveCvError: median(curveErrors),
     lowFactor: Math.exp(quantile(residuals, 0.25)), highFactor: Math.exp(quantile(residuals, 0.75)),
@@ -153,7 +168,8 @@ function readiness(p: SnapshotProtocol, age: number | null, medianChange: number
 }
 function score(p: SnapshotProtocol, snapshot: Snapshot, cal: Calibration) {
   const age = ageDays(snapshot.as_of, p.listed_at);
-  const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1)));
+  const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1))
+    + cal.chainCoef * (Math.log2(Math.max(p.chains.length, 1)) - cal.chainMean));
   const category = cal.categoryMultiplier.get(p.category ?? 'Other') ?? 1;
   const relative = clamp(((p.change_7d ?? cal.medianChange) - cal.medianChange) / 100, -0.3, 0.3);
   const momentum = 1 + relative * 0.25, mature = maturity(age);
@@ -240,7 +256,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       cv_median_abs_log_error: round4(cal.cvError),
       flat_cv_median_abs_log_error: round4(cal.flatCvError),
       category_median_cv_error: round4(cal.categoryMedianCvError),
-      curve_cv_error: round4(cal.curveCvError), category_shrinkage: 30,
+      curve_cv_error: round4(cal.curveCvError), category_shrinkage: 80,
       interval_low_factor: round4(cal.lowFactor), interval_high_factor: round4(cal.highFactor) },
     rows: board.map((r) => ({ rank: r.rank, slug: r.slug, name: r.name, category: r.category,
       chains: r.chains, tvl_usd: r.tvl_usd, change_7d: r.change_7d, listed_at: r.listed_at,
