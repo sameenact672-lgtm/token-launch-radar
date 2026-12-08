@@ -161,18 +161,21 @@
     <section class="method" aria-labelledby="methodTitle">
       <h2 id="methodTitle">How the ranking is built</h2>
       <p class="formula">ln(value) = ${esc(fixed4(cal.intercept))} + ${esc(fixed4(cal.slope))} × ln(TVL)</p>
-      <p>The curve is fitted by least squares on the <strong>${esc(cal.sample_size)}</strong>
-        live-token protocols in board-eligible categories in this snapshot (bridges, liquid
-        staking/restaking and exchanges are excluded, as they are from the board; a further
-        <strong>${esc(cal.trimmed_size)}</strong> whose live cap sits more than about 26× above
-        or 20× below the first fit are dropped and the model refitted, since those caps are
-        plainly set by something other than TVL; the slope is also shrunk weakly toward
-        square-root scaling), then each pre-token protocol is priced from its
+      <p>The curve is fitted by weighted least squares on the live-token protocols in this
+        snapshot: the <strong>${esc(cal.sample_size)}</strong> in board-eligible categories at
+        full weight, bridges and liquid staking/restaking downweighted (their caps track the
+        assets they wrap), exchanges excluded, and very large protocols gently downweighted so
+        a few giants do not set the curve. A further
+        <strong>${esc(cal.trimmed_size)}</strong> eligible protocols whose live cap sits more
+        than about 30× above or 20× below the first fit are dropped and the model refitted,
+        since those caps are plainly set by something other than TVL; the slope is also shrunk
+        weakly toward square-root scaling. Then each pre-token protocol is priced from its
         own TVL. A category residual is added in log space, shrunk toward zero with a shrinkage
         denominator of <strong>${esc(cal.category_shrinkage)}</strong> so a category with few live
-        peers stays near the curve instead of chasing one outlier. Momentum, maturity and chain
-        reach then adjust the result, with their combined correction capped at
-        <strong>0.85–1.18</strong>.</p>
+        peers stays near the curve instead of chasing one outlier, plus a second, far more
+        heavily shrunk category pass on what the first terms leave unexplained. Momentum,
+        maturity and chain reach then adjust the result, with their combined correction capped
+        at <strong>0.85–1.18</strong>.</p>
       <h3>Five-fold error, four candidates</h3>
       <p>Median absolute log error when each fifth of the live set is priced by a model fitted
         on the other four. Lower is better.</p>

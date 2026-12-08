@@ -8,7 +8,7 @@ A token launch radar for make.fun's token-radar-01 competition. It reads the sea
 
 ## Model
 
-`ln(value) = 8.5720 + 0.4347 * ln(TVL)`, fitted on 83 protocols that already trade in board-eligible categories (94 eligible, minus 11 whose live cap sits more than about 30x above or 20x below the first fit), with the slope shrunk weakly toward square-root scaling, a category residual shrunk by 80, a fitted chain-reach term capped at three chains, a hard-shrunk ln(TVL) curvature term, and bounded momentum, maturity and chain-reach adjustments. Five-fold median absolute log error over the 94-protocol calibration sample is 1.0827, versus 1.4953 for a flat 0.25x TVL multiple, 1.6104 for category medians and 1.4046 for the curve alone.
+`ln(value) = 8.2716 + 0.4532 * ln(TVL)`, fitted by weighted least squares on the live-token protocols (83 kept in board-eligible categories of 94 eligible, minus 11 whose live cap sits more than about 30x above or 20x below the first fit; bridges and liquid staking/restaking downweighted to 0.2, very large protocols gently downweighted), with the slope shrunk weakly toward square-root scaling, a category residual shrunk by 80 plus a second category pass shrunk by 240, a fitted chain-reach term capped at three chains, a hard-shrunk ln(TVL) curvature term, and bounded momentum, maturity and chain-reach adjustments. Five-fold median absolute log error over the 94-protocol calibration sample is 1.0778, versus 1.4953 for a flat 0.25x TVL multiple, 1.6104 for category medians and 1.4013 for the curve alone.
 
 ## Run
 
