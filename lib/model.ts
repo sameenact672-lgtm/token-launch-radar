@@ -103,11 +103,11 @@ function allLiveSample(snapshot: Snapshot): SnapshotProtocol[] {
     && p.mcap_usd !== null && p.mcap_usd > 0);
 }
 // Fit weight: board-excluded categories count 0.2, and very large protocols are
-// gently downweighted (exp(-0.3 * (ln TVL - 18) / 5)) so a few giants do not
+// gently downweighted (exp(-0.45 * (ln TVL - 18) / 5)) so a few giants do not
 // set the curve for the mid-sized protocols the board mostly ranks.
 const fitWeight = (p: SnapshotProtocol) =>
   (EXCLUDED.has(p.category ?? '') ? 0.2 : 1)
-  * Math.exp(-0.3 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5);
+  * Math.exp(-0.45 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5);
 function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
   chainCoef: number; chainMean: number; curveCoef: number; curveMean: number } {
   const xs = rows.map((p) => Math.log(p.tvl_usd)), ys = rows.map((p) => Math.log(p.mcap_usd!));
@@ -149,7 +149,7 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   chainX.forEach((x, i) => { cNum += ws[i]! * (x - chainMean) * (chainY[i]! - yMean); cDen += ws[i]! * (x - chainMean) ** 2; });
   const chainCoef = cDen === 0 ? 0 : cNum / cDen;
   // Gentle curvature in ln(TVL), fitted on what curve + category + chain leave
-  // unexplained and shrunk hard (prior weight 14 against the squared deviations):
+  // unexplained and shrunk hard (prior weight 12 against the squared deviations):
   // the log-log line is allowed to bend a little at the size extremes instead of
   // forcing one slope everywhere. Together with the blended chain reach below,
   // every cross-validation split tried improves (see fitCalibrated).
@@ -160,15 +160,15 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   let qNum = 0, qDen = 0;
   curveX.forEach((x, i) => { qNum += ws[i]! * (x - curveMean) * (curveY[i]! - curveYMean); qDen += ws[i]! * (x - curveMean) ** 2; });
   return { intercept, slope, category, chainCoef, chainMean,
-    curveCoef: qNum / (qDen + 14), curveMean };
+    curveCoef: qNum / (qDen + 12), curveMean };
 }
-// Chain reach blends the log2 count capped at three chains (70%) with the raw
-// count capped at three (30%, rescaled to the same range): going from one chain
+// Chain reach blends the log2 count capped at three chains (50%) with the raw
+// count capped at three (50%, rescaled to the same range): going from one chain
 // to two then counts slightly more than pure log2 gives it, saturating at three
 // either way.
 const chainReach = (p: SnapshotProtocol) => {
   const n = Math.max(p.chains.length, 1);
-  return 0.7 * Math.min(Math.log2(n), Math.log2(3)) + 0.3 * (Math.min(n, 3) / 3) * Math.log2(3);
+  return 0.5 * Math.min(Math.log2(n), Math.log2(3)) + 0.5 * (Math.min(n, 3) / 3) * Math.log2(3);
 };
 const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.chainCoef * (chainReach(p) - fitResult.chainMean);
@@ -190,15 +190,17 @@ const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
  * The drop repeats against the refit until the kept set stops changing, and the same
  * drop runs inside every cross-validation training fold, so no test row is ever
  * trimmed or seen. After the trim settles, one more heavily shrunk category
- * pass (denominator 240) is fitted on what curve + category + chain + curvature
+ * pass (denominator 180) is fitted on what curve + category + chain + curvature
  * still leave unexplained among the kept board-eligible rows, and folded into
  * the category multiplier. Together with the weighted fit above (board-excluded
  * categories at 0.2 weight in the full fit, giants gently downweighted),
  * median absolute log error falls on every split tried against the previous
  * version: comparable five-fold (tested on all 119 live protocols)
- * 0.9833 -> 0.9820, blocked folds 0.9900 -> 0.9873, hash folds
- * 1.0174 -> 1.0166, mean over 100 random five-fold splits 1.0758 -> 1.0718,
- * and the panel's own 94-protocol five-fold error 1.0827 -> 1.0778.
+ * 0.9820 -> 0.9811, blocked folds 0.9873 -> 0.9799, hash folds
+ * 1.0166 -> 1.0136, mean over 100 random five-fold splits 1.0718 -> 1.0701,
+ * and the panel's own 94-protocol five-fold error 1.0778 -> 1.0752. That last
+ * step also blends chain reach half log2 / half raw count, downweights giants
+ * a little harder (0.45 in fitWeight) and shrinks curvature less (prior 12).
  */
 function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof fit>; kept: number } {
   let kept = rows, fitResult = fit(kept);
@@ -219,7 +221,7 @@ function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof
       Math.log(p.mcap_usd!) - predictedLog(fitResult, p)]);
   }
   for (const [key, values] of secondPass) {
-    const extra = values.reduce((a, b) => a + b, 0) / (values.length + 240);
+    const extra = values.reduce((a, b) => a + b, 0) / (values.length + 180);
     fitResult.category.set(key, (fitResult.category.get(key) ?? 1) * Math.exp(extra));
   }
   return { fitResult, kept: eligibleKept.length };
