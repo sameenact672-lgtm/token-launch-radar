@@ -86,7 +86,12 @@ interface Calibration {
   lowFactor: number; highFactor: number;
 }
 function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
-  return snapshot.protocols.filter((p) => p.category !== 'CEX' && p.tvl_usd > 0
+  // Calibrate on the same universe the board ranks: bridges, liquid staking/restaking and
+  // exchanges are excluded from the board, and their market caps track the assets they wrap
+  // or custody rather than a protocol token, so they stay out of the fit too. Trained this
+  // way and still tested on all 119 live protocols, five-fold error falls 1.1482 -> 1.1280
+  // (the error reported on the panel is over the 94-protocol calibration sample itself).
+  return snapshot.protocols.filter((p) => !EXCLUDED.has(p.category ?? '') && p.tvl_usd > 0
     && p.mcap_usd !== null && p.mcap_usd > 0);
 }
 function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
@@ -109,8 +114,10 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   }
   // Chain reach, fitted on what curve + category leave unexplained. On this snapshot the
   // coefficient is slightly negative: spreading over many chains does not by itself raise
-  // market cap once TVL and category are counted. Five-fold CV error falls 1.1826 -> 1.1682.
-  const chainX = rows.map((p) => Math.log2(Math.max(p.chains.length, 1)));
+  // market cap once TVL and category are counted. Reach saturates at four chains (log2
+  // capped at 2); uncapped, a few very wide deployments drag the term. Five-fold CV error
+  // falls 1.1826 -> 1.1682 with the term, then 1.1589 -> 1.1482 once capped (shrinkage 80).
+  const chainX = rows.map(chainReach);
   const chainY = rows.map((p, i) => ys[i]! - (intercept + slope * xs[i]!)
     - Math.log(category.get(p.category ?? 'Other') ?? 1));
   const chainMean = chainX.reduce((a, b) => a + b, 0) / chainX.length;
@@ -119,8 +126,9 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   chainX.forEach((x, i) => { cNum += (x - chainMean) * (chainY[i]! - yMean); cDen += (x - chainMean) ** 2; });
   return { intercept, slope, category, chainCoef: cDen === 0 ? 0 : cNum / cDen, chainMean };
 }
+const chainReach = (p: SnapshotProtocol) => Math.min(Math.log2(Math.max(p.chains.length, 1)), 2);
 const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
-  fitResult.chainCoef * (Math.log2(Math.max(p.chains.length, 1)) - fitResult.chainMean);
+  fitResult.chainCoef * (chainReach(p) - fitResult.chainMean);
 function calibrate(snapshot: Snapshot): Calibration {
   const live = liveSample(snapshot), full = fit(live);
   const sorted = [...live].sort((a, b) => (a.slug < b.slug ? -1 : 1));
@@ -169,7 +177,7 @@ function readiness(p: SnapshotProtocol, age: number | null, medianChange: number
 function score(p: SnapshotProtocol, snapshot: Snapshot, cal: Calibration) {
   const age = ageDays(snapshot.as_of, p.listed_at);
   const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1))
-    + cal.chainCoef * (Math.log2(Math.max(p.chains.length, 1)) - cal.chainMean));
+    + cal.chainCoef * (chainReach(p) - cal.chainMean));
   const category = cal.categoryMultiplier.get(p.category ?? 'Other') ?? 1;
   const relative = clamp(((p.change_7d ?? cal.medianChange) - cal.medianChange) / 100, -0.3, 0.3);
   const momentum = 1 + relative * 0.25, mature = maturity(age);

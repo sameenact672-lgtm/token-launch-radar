@@ -162,7 +162,9 @@
       <h2 id="methodTitle">How the ranking is built</h2>
       <p class="formula">ln(value) = ${esc(fixed4(cal.intercept))} + ${esc(fixed4(cal.slope))} × ln(TVL)</p>
       <p>The curve is fitted by least squares on the <strong>${esc(cal.sample_size)}</strong>
-        live-token protocols in this snapshot, then each pre-token protocol is priced from its
+        live-token protocols in board-eligible categories in this snapshot (bridges, liquid
+        staking/restaking and exchanges are excluded, as they are from the board), then each
+        pre-token protocol is priced from its
         own TVL. A category residual is added in log space, shrunk toward zero with a shrinkage
         denominator of <strong>${esc(cal.category_shrinkage)}</strong> so a category with few live
         peers stays near the curve instead of chasing one outlier. Momentum, maturity and chain
