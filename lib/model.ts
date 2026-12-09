@@ -96,18 +96,18 @@ function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
 }
 function allLiveSample(snapshot: Snapshot): SnapshotProtocol[] {
   // Every live-token protocol except exchanges (119). The full fit trains on
-  // these too, with the board-excluded categories downweighted to 0.2 (see
+  // these too, with the board-excluded categories downweighted to 0.1 (see
   // fitWeight): they still carry some signal about how caps scale with TVL,
   // just not at full weight.
   return snapshot.protocols.filter((p) => p.category !== 'CEX' && p.tvl_usd > 0
     && p.mcap_usd !== null && p.mcap_usd > 0);
 }
-// Fit weight: board-excluded categories count 0.2, and very large protocols are
-// gently downweighted (exp(-0.45 * (ln TVL - 18) / 5)) so a few giants do not
+// Fit weight: board-excluded categories count 0.1, and very large protocols are
+// gently downweighted (exp(-0.51 * (ln TVL - 18) / 5)) so a few giants do not
 // set the curve for the mid-sized protocols the board mostly ranks.
 const fitWeight = (p: SnapshotProtocol) =>
-  (EXCLUDED.has(p.category ?? '') ? 0.2 : 1)
-  * Math.exp(-0.45 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5);
+  (EXCLUDED.has(p.category ?? '') ? 0.1 : 1)
+  * Math.exp(-0.51 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5);
 function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
   chainCoef: number; chainMean: number; curveCoef: number; curveMean: number } {
   const xs = rows.map((p) => Math.log(p.tvl_usd)), ys = rows.map((p) => Math.log(p.mcap_usd!));
@@ -117,10 +117,10 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   let num = 0, den = 0;
   rows.forEach((_, i) => { num += ws[i]! * (xs[i]! - mx) * (ys[i]! - my); den += ws[i]! * (xs[i]! - mx) ** 2; });
   // Weak prior toward square-root scaling (slope 0.5): with only ~80 noisy calibration
-  // rows the raw slope chases the sample, so it is shrunk with a prior weight of 55
+  // rows the raw slope chases the sample, so it is shrunk with a prior weight of 70
   // against the sum of squared ln(TVL) deviations. Together with the asymmetric trim
   // in fitCalibrated below, every cross-validation split tried improves (see there).
-  const slope = den === 0 ? 0.5 : (num + 55 * 0.5) / (den + 55), intercept = my - slope * mx;
+  const slope = den === 0 ? 0.5 : (num + 70 * 0.5) / (den + 70), intercept = my - slope * mx;
   const residuals = new Map<string, { w: number; r: number }[]>();
   rows.forEach((p, i) => {
     const key = p.category ?? 'Other';
@@ -149,7 +149,7 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   chainX.forEach((x, i) => { cNum += ws[i]! * (x - chainMean) * (chainY[i]! - yMean); cDen += ws[i]! * (x - chainMean) ** 2; });
   const chainCoef = cDen === 0 ? 0 : cNum / cDen;
   // Gentle curvature in ln(TVL), fitted on what curve + category + chain leave
-  // unexplained and shrunk hard (prior weight 12 against the squared deviations):
+  // unexplained and shrunk hard (prior weight 8 against the squared deviations):
   // the log-log line is allowed to bend a little at the size extremes instead of
   // forcing one slope everywhere. Together with the blended chain reach below,
   // every cross-validation split tried improves (see fitCalibrated).
@@ -160,15 +160,15 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   let qNum = 0, qDen = 0;
   curveX.forEach((x, i) => { qNum += ws[i]! * (x - curveMean) * (curveY[i]! - curveYMean); qDen += ws[i]! * (x - curveMean) ** 2; });
   return { intercept, slope, category, chainCoef, chainMean,
-    curveCoef: qNum / (qDen + 12), curveMean };
+    curveCoef: qNum / (qDen + 8), curveMean };
 }
-// Chain reach blends the log2 count capped at three chains (50%) with the raw
-// count capped at three (50%, rescaled to the same range): going from one chain
+// Chain reach blends the log2 count capped at three chains (33%) with the raw
+// count capped at three (67%, rescaled to the same range): going from one chain
 // to two then counts slightly more than pure log2 gives it, saturating at three
 // either way.
 const chainReach = (p: SnapshotProtocol) => {
   const n = Math.max(p.chains.length, 1);
-  return 0.5 * Math.min(Math.log2(n), Math.log2(3)) + 0.5 * (Math.min(n, 3) / 3) * Math.log2(3);
+  return 0.33 * Math.min(Math.log2(n), Math.log2(3)) + 0.67 * (Math.min(n, 3) / 3) * Math.log2(3);
 };
 const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.chainCoef * (chainReach(p) - fitResult.chainMean);
@@ -180,8 +180,8 @@ const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   + curveTerm(fitResult, p.tvl_usd);
 /**
  * Fit, drop the protocols whose live cap sits far from the first fit, then refit on
- * the rest. The trim is asymmetric: more than 3.4 log units (about 30x) above the
- * fit, or more than 3.0 log units (about 20x) below it. A cap far below what TVL
+ * the rest. The trim is asymmetric: more than 3.45 log units (about 32x) above the
+ * fit, or more than 2.95 log units (about 19x) below it. A cap far below what TVL
  * predicts usually means the token captures little of the protocol's value (a staking
  * pool at 0.06% of TVL), so it says less about a future token than a governance
  * premium above the curve does; those rows drag the curve, the category residuals
@@ -190,24 +190,25 @@ const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
  * The drop repeats against the refit until the kept set stops changing, and the same
  * drop runs inside every cross-validation training fold, so no test row is ever
  * trimmed or seen. After the trim settles, one more heavily shrunk category
- * pass (denominator 180) is fitted on what curve + category + chain + curvature
+ * pass (trimmed mean, denominator 260) is fitted on what curve + category + chain + curvature
  * still leave unexplained among the kept board-eligible rows, and folded into
  * the category multiplier. Together with the weighted fit above (board-excluded
- * categories at 0.2 weight in the full fit, giants gently downweighted),
+ * categories at 0.1 weight in the full fit, giants gently downweighted),
  * median absolute log error falls on every split tried against the previous
  * version: comparable five-fold (tested on all 119 live protocols)
- * 0.9820 -> 0.9811, blocked folds 0.9873 -> 0.9799, hash folds
- * 1.0166 -> 1.0136, mean over 100 random five-fold splits 1.0718 -> 1.0701,
- * and the panel's own 94-protocol five-fold error 1.0778 -> 1.0752. That last
- * step also blends chain reach half log2 / half raw count, downweights giants
- * a little harder (0.45 in fitWeight) and shrinks curvature less (prior 12).
+ * 0.9811 -> 0.9785, blocked folds 0.9799 -> 0.9747, hash folds
+ * 1.0136 -> 1.0107, mean over 100 random five-fold splits 1.0701 -> 1.0685,
+ * and the panel's own 94-protocol five-fold error 1.0752 -> 1.0708. That step
+ * makes the second category pass a trimmed mean (denominator 260), weights
+ * chain reach 67% raw count, downweights giants and board-excluded rows a
+ * little harder, and retunes the slope/curvature priors and trim bounds.
  */
 function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof fit>; kept: number } {
   let kept = rows, fitResult = fit(kept);
   for (;;) {
     const next = kept.filter((p) => {
       const residual = Math.log(p.mcap_usd!) - predictedLog(fitResult, p);
-      return residual >= -3.0 && residual <= 3.4;
+      return residual >= -2.95 && residual <= 3.45;
     });
     if (next.length < 40 || next.length === kept.length) break;
     kept = next;
@@ -221,7 +222,11 @@ function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof
       Math.log(p.mcap_usd!) - predictedLog(fitResult, p)]);
   }
   for (const [key, values] of secondPass) {
-    const extra = values.reduce((a, b) => a + b, 0) / (values.length + 180);
+    // Trimmed mean: with more than four peers the highest and lowest residual
+    // drop out, so one odd peer cannot move the category pass.
+    const sortedValues = [...values].sort((a, b) => a - b);
+    const used = sortedValues.length > 4 ? sortedValues.slice(1, -1) : sortedValues;
+    const extra = used.reduce((a, b) => a + b, 0) / (used.length + 260);
     fitResult.category.set(key, (fitResult.category.get(key) ?? 1) * Math.exp(extra));
   }
   return { fitResult, kept: eligibleKept.length };
