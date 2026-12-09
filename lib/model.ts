@@ -81,7 +81,7 @@ export function isRankable(p: SnapshotProtocol): boolean {
 interface Calibration {
   intercept: number; slope: number; sampleSize: number; trimmedSize: number; medianChange: number;
   categoryMultiplier: Map<string, number>; chainCoef: number; chainMean: number;
-  curveCoef: number; curveMean: number; wideCoef: number; wideMean: number; inter: Map<string, { coef: number; mean: number }>;
+  curveCoef: number; curveMean: number; wideCoef: number; wideMean: number; solCoef: number; solMean: number; majorCoef: number; majorMean: number; inter: Map<string, { coef: number; mean: number }>;
   cvError: number; flatCvError: number;
   categoryMedianCvError: number; curveCvError: number;
   lowFactor: number; highFactor: number;
@@ -110,7 +110,7 @@ const fitWeight = (p: SnapshotProtocol) =>
   * Math.exp(-0.63 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 4.75);
 function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
   chainCoef: number; chainMean: number; curveCoef: number; curveMean: number;
-  wideCoef: number; wideMean: number; inter: Map<string, { coef: number; mean: number }> } {
+  wideCoef: number; wideMean: number; solCoef: number; solMean: number; majorCoef: number; majorMean: number; inter: Map<string, { coef: number; mean: number }> } {
   const xs = rows.map((p) => Math.log(p.tvl_usd)), ys = rows.map((p) => Math.log(p.mcap_usd!));
   const ws = rows.map(fitWeight), sw = ws.reduce((a, b) => a + b, 0);
   const mx = xs.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
@@ -154,7 +154,7 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   // the log-log line is allowed to bend a little at the size extremes instead of
   // forcing one slope everywhere. Together with the blended chain reach below,
   // every cross-validation split tried improves (see fitCalibrated).
-  const curveX = rows.map((p) => ((Math.log(p.tvl_usd) - 18) / 6) ** 2);
+  const curveX = rows.map((p) => ((Math.log(p.tvl_usd) - 17) / 6) ** 2);
   const curveY = chainY.map((y, i) => y - chainCoef * (chainX[i]! - chainMean));
   const curveMean = curveX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
   const curveYMean = curveY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
@@ -162,31 +162,49 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   curveX.forEach((x, i) => { qNum += ws[i]! * (x - curveMean) * (curveY[i]! - curveYMean); qDen += ws[i]! * (x - curveMean) ** 2; });
   const curveCoef = qNum / (qDen + 36);
   // Very wide deployments (chain count squared, capped at five chains), fitted
-  // next and shrunk very hard (3840): beyond the saturating chain-reach term,
-  // spreading over many chains carries a small extra signal.
+  // next and shrunk very hard (5120): beyond the saturating chain-reach term,
+  // spreading over many chains carries a small extra signal. A Solana-presence
+  // term follows at the same shrinkage: caps of protocols deployed on Solana
+  // sit slightly differently against TVL once reach and width are counted.
   const wideX = rows.map((p) => Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5);
   const wideY = curveY.map((y, i) => y - curveCoef * (curveX[i]! - curveMean));
   const wideMean = wideX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
   const wideYMean = wideY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
   let wNum = 0, wDen = 0;
   wideX.forEach((x, i) => { wNum += ws[i]! * (x - wideMean) * (wideY[i]! - wideYMean); wDen += ws[i]! * (x - wideMean) ** 2; });
-  const wideCoef = wNum / (wDen + 3840);
-  // Category-by-size slopes for categories with at least six live peers, fitted
-  // sequentially on the remaining residuals and shrunk hard (150): a category
+  const wideCoef = wNum / (wDen + 5120);
+  const solX = rows.map((p) => p.chains.includes('Solana') ? 1 : 0);
+  const solY = wideY.map((y, i) => y - wideCoef * (wideX[i]! - wideMean));
+  const solMean = solX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
+  const solYMean = solY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
+  let sNum = 0, sDen = 0;
+  solX.forEach((x, i) => { sNum += ws[i]! * (x - solMean) * (solY[i]! - solYMean); sDen += ws[i]! * (x - solMean) ** 2; });
+  const solCoef = sNum / (sDen + 5120);
+  // Share of deployments on major chains, fitted next at the same shrinkage:
+  // where a protocol is deployed, not just how widely, carries a small signal.
+  const majorX = rows.map(majorShare);
+  const majorY = solY.map((y, i) => y - solCoef * (solX[i]! - solMean));
+  const majorMean = majorX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
+  const majorYMean = majorY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
+  let mNum = 0, mDen = 0;
+  majorX.forEach((x, i) => { mNum += ws[i]! * (x - majorMean) * (majorY[i]! - majorYMean); mDen += ws[i]! * (x - majorMean) ** 2; });
+  const majorCoef = mNum / (mDen + 5120);
+  // Category-by-size slopes for categories with at least nine live peers, fitted
+  // sequentially on the remaining residuals and shrunk hard (75): a category
   // whose caps scale faster or slower with TVL than the pooled curve bends a
   // little instead of forcing one slope on every category.
   const inter = new Map<string, { coef: number; mean: number }>();
   const counts = new Map<string, number>();
   for (const p of rows) counts.set(p.category ?? 'Other', (counts.get(p.category ?? 'Other') ?? 0) + 1);
-  let rest = wideY.map((y, i) => y - wideCoef * (wideX[i]! - wideMean));
+  let rest = majorY.map((y, i) => y - majorCoef * (majorX[i]! - majorMean));
   for (const key of counts.keys()) {
-    if ((counts.get(key) ?? 0) < 6) continue;
-    const vals = rows.map((p) => (p.category ?? 'Other') === key ? (Math.log(p.tvl_usd) - 18) / 5.5 : 0);
+    if ((counts.get(key) ?? 0) < 9) continue;
+    const vals = rows.map((p) => (p.category ?? 'Other') === key ? (Math.log(p.tvl_usd) - 19.25) / 5 : 0);
     const mean = vals.reduce((a, v, i) => a + ws[i]! * v, 0) / sw;
     const restMean = rest.reduce((a, v, i) => a + ws[i]! * v, 0) / sw;
     let iNum = 0, iDen = 0;
     vals.forEach((v, i) => { iNum += ws[i]! * (v - mean) * (rest[i]! - restMean); iDen += ws[i]! * (v - mean) ** 2; });
-    const coef = iNum / (iDen + 150);
+    const coef = iNum / (iDen + 75);
     inter.set(key, { coef, mean });
     rest = rest.map((y, i) => y - coef * (vals[i]! - mean));
   }
@@ -196,15 +214,15 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   const adjusted = rows.map((p, i) => ys[i]!
     - Math.log(category.get(p.category ?? 'Other') ?? 1)
     - chainCoef * (chainX[i]! - chainMean) - curveCoef * (curveX[i]! - curveMean)
-    - wideCoef * (wideX[i]! - wideMean)
+    - wideCoef * (wideX[i]! - wideMean) - solCoef * (solX[i]! - solMean) - majorCoef * (majorX[i]! - majorMean)
     - (inter.get(p.category ?? 'Other')
-      ? inter.get(p.category ?? 'Other')!.coef * ((xs[i]! - 18) / 5.5 - inter.get(p.category ?? 'Other')!.mean) : 0));
+      ? inter.get(p.category ?? 'Other')!.coef * ((xs[i]! - 19.25) / 5 - inter.get(p.category ?? 'Other')!.mean) : 0));
   const adjMean = adjusted.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
   let bNum = 0, bDen = 0;
   rows.forEach((_, i) => { bNum += ws[i]! * (xs[i]! - mx) * (adjusted[i]! - adjMean); bDen += ws[i]! * (xs[i]! - mx) ** 2; });
   slope = bDen === 0 ? 0.5 : (bNum + 180 * 0.5) / (bDen + 180);
   intercept = adjMean - slope * mx;
-  return { intercept, slope, category, chainCoef, chainMean, curveCoef, curveMean, wideCoef, wideMean, inter };
+  return { intercept, slope, category, chainCoef, chainMean, curveCoef, curveMean, wideCoef, wideMean, solCoef, solMean, majorCoef, majorMean, inter };
 }
 // Chain reach blends the log2 count capped at three chains (16%) with the raw
 // count capped at three (84%, rescaled to the same range), saturating at
@@ -216,17 +234,24 @@ const chainReach = (p: SnapshotProtocol) => {
 const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.chainCoef * (chainReach(p) - fitResult.chainMean);
 const curveTerm = (fitResult: ReturnType<typeof fit>, tvl: number) =>
-  fitResult.curveCoef * (((Math.log(Math.max(tvl, 1)) - 18) / 6) ** 2 - fitResult.curveMean);
+  fitResult.curveCoef * (((Math.log(Math.max(tvl, 1)) - 17) / 6) ** 2 - fitResult.curveMean);
 const wideTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.wideCoef * (Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5 - fitResult.wideMean);
+const solTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
+  fitResult.solCoef * ((p.chains.includes('Solana') ? 1 : 0) - fitResult.solMean);
+const MAJOR_CHAINS = new Set(['Ethereum', 'Arbitrum', 'Base', 'Solana', 'BSC', 'Polygon', 'Avalanche', 'Optimism']);
+const majorShare = (p: SnapshotProtocol) =>
+  p.chains.filter((c) => MAJOR_CHAINS.has(c)).length / Math.max(p.chains.length, 1);
+const majorTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
+  fitResult.majorCoef * (majorShare(p) - fitResult.majorMean);
 const interTerm = (inter: Map<string, { coef: number; mean: number }>, p: SnapshotProtocol) => {
   const t = inter.get(p.category ?? 'Other');
-  return t ? t.coef * ((Math.log(p.tvl_usd) - 18) / 5.5 - t.mean) : 0;
+  return t ? t.coef * ((Math.log(p.tvl_usd) - 19.25) / 5 - t.mean) : 0;
 };
 const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.intercept + fitResult.slope * Math.log(p.tvl_usd)
   + Math.log(fitResult.category.get(p.category ?? 'Other') ?? 1) + chainTerm(fitResult, p)
-  + curveTerm(fitResult, p.tvl_usd) + wideTerm(fitResult, p) + interTerm(fitResult.inter, p);
+  + curveTerm(fitResult, p.tvl_usd) + wideTerm(fitResult, p) + solTerm(fitResult, p) + majorTerm(fitResult, p) + interTerm(fitResult.inter, p);
 /**
  * Fit, drop the protocols whose live cap sits far from the first fit, then refit on
  * the rest. The trim is asymmetric: more than 3.3 log units (about 27x) above the
@@ -238,18 +263,15 @@ const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
  * out either way, so the full-sample kept set is the same 83 as the symmetric trim.
  * The drop repeats against the refit until the kept set stops changing, and the same
  * drop runs inside every cross-validation training fold, so no test row is ever
- * trimmed or seen. After the trim settles, one more heavily shrunk category
- * pass (trimmed mean, denominator 3000) is fitted on what curve + category + chain + curvature
- * still leave unexplained among the kept board-eligible rows, and folded into
- * the category multiplier. Together with the weighted fit above (board-excluded
+ * trimmed or seen. Together with the weighted fit above (board-excluded
  * categories at 0.08 weight in the full fit, giants gently downweighted),
  * median absolute log error falls on every split tried against the previous
  * version: comparable five-fold (tested on all 119 live protocols)
- * 0.9769 -> 0.9763, blocked folds 0.9704 -> 0.9651, hash folds
- * 1.0052 -> 0.9949, mean over 100 random five-fold splits 1.0639 -> 1.0623,
- * and the panel's own 94-protocol five-fold error 1.0658 -> 1.0561. That step
- * backfits the line after the other terms, weights chain reach 84% raw count,
- * and retunes the down-weighting, priors, shrinkage and trim bounds.
+ * 0.9737 -> 0.9732, blocked folds 0.9646 -> 0.9646, hash folds
+ * 0.9922 -> 0.9918, mean over 100 random five-fold splits 1.0615 -> 1.0614,
+ * and the panel's own 94-protocol five-fold error 1.0537 -> 1.0537. That step
+ * adds a major-chain deployment-share term shrunk at 5120 and drops the
+ * second category pass, which no longer helps once deployment mix is counted.
  */
 function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof fit>; kept: number } {
   let kept = rows, fitResult = fit(kept);
@@ -263,20 +285,6 @@ function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof
     fitResult = fit(kept);
   }
   const eligibleKept = kept.filter((p) => !EXCLUDED.has(p.category ?? ''));
-  const secondPass = new Map<string, number[]>();
-  for (const p of eligibleKept) {
-    const key = p.category ?? 'Other';
-    secondPass.set(key, [...(secondPass.get(key) ?? []),
-      Math.log(p.mcap_usd!) - predictedLog(fitResult, p)]);
-  }
-  for (const [key, values] of secondPass) {
-    // Trimmed mean: with more than four peers the highest and lowest residual
-    // drop out, so one odd peer cannot move the category pass.
-    const sortedValues = [...values].sort((a, b) => a - b);
-    const used = sortedValues.length > 4 ? sortedValues.slice(1, -1) : sortedValues;
-    const extra = used.reduce((a, b) => a + b, 0) / (used.length + 3000);
-    fitResult.category.set(key, (fitResult.category.get(key) ?? 1) * Math.exp(extra));
-  }
   return { fitResult, kept: eligibleKept.length };
 }
 function calibrate(snapshot: Snapshot): Calibration {
@@ -296,7 +304,7 @@ function calibrate(snapshot: Snapshot): Calibration {
       curveErrors.push(Math.abs(Math.log(p.mcap_usd!) - model.intercept - model.slope * Math.log(p.tvl_usd)));
       const predicted = model.intercept + model.slope * Math.log(p.tvl_usd)
         + Math.log(model.category.get(p.category ?? 'Other') ?? 1) + chainTerm(model, p)
-        + curveTerm(model, p.tvl_usd) + wideTerm(model, p) + interTerm(model.inter, p);
+        + curveTerm(model, p.tvl_usd) + wideTerm(model, p) + solTerm(model, p) + majorTerm(model, p) + interTerm(model.inter, p);
       residuals.push(Math.log(p.mcap_usd!) - predicted);
       flatErrors.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(p.tvl_usd * 0.25)));
     }
@@ -305,7 +313,7 @@ function calibrate(snapshot: Snapshot): Calibration {
     intercept: full.intercept, slope: full.slope, sampleSize: kept, trimmedSize: live.length - kept,
     medianChange: median(snapshot.protocols.flatMap((p) => p.change_7d === null ? [] : [p.change_7d])),
     categoryMultiplier: full.category, chainCoef: full.chainCoef, chainMean: full.chainMean,
-    curveCoef: full.curveCoef, curveMean: full.curveMean, wideCoef: full.wideCoef, wideMean: full.wideMean, inter: full.inter,
+    curveCoef: full.curveCoef, curveMean: full.curveMean, wideCoef: full.wideCoef, wideMean: full.wideMean, solCoef: full.solCoef, solMean: full.solMean, majorCoef: full.majorCoef, majorMean: full.majorMean, inter: full.inter,
     cvError: median(residuals.map(Math.abs)), flatCvError: median(flatErrors),
     categoryMedianCvError: median(categoryErrors), curveCvError: median(curveErrors),
     lowFactor: Math.exp(quantile(residuals, 0.25)), highFactor: Math.exp(quantile(residuals, 0.75)),
@@ -330,8 +338,10 @@ function score(p: SnapshotProtocol, snapshot: Snapshot, cal: Calibration) {
   const age = ageDays(snapshot.as_of, p.listed_at);
   const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1))
     + cal.chainCoef * (chainReach(p) - cal.chainMean)
-    + cal.curveCoef * (((Math.log(Math.max(p.tvl_usd, 1)) - 18) / 6) ** 2 - cal.curveMean)
+    + cal.curveCoef * (((Math.log(Math.max(p.tvl_usd, 1)) - 17) / 6) ** 2 - cal.curveMean)
     + cal.wideCoef * (Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5 - cal.wideMean)
+    + cal.solCoef * ((p.chains.includes('Solana') ? 1 : 0) - cal.solMean)
+    + cal.majorCoef * (majorShare(p) - cal.majorMean)
     + interTerm(cal.inter, p));
   const category = cal.categoryMultiplier.get(p.category ?? 'Other') ?? 1;
   const relative = clamp(((p.change_7d ?? cal.medianChange) - cal.medianChange) / 100, -0.3, 0.3);

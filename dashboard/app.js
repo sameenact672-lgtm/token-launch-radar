@@ -172,8 +172,8 @@
         weakly toward square-root scaling. Then each pre-token protocol is priced from its
         own TVL. A category residual is added in log space, shrunk toward zero with a shrinkage
         denominator of <strong>${esc(cal.category_shrinkage)}</strong> so a category with few live
-        peers stays near the curve instead of chasing one outlier, plus a second, far more
-        heavily shrunk category pass on what the first terms leave unexplained. Momentum,
+        peers stays near the curve instead of chasing one outlier. Chain reach, deployment
+        width and major-chain share add small, heavily shrunk terms. Momentum,
         maturity and chain reach then adjust the result, with their combined correction capped
         at <strong>0.85–1.18</strong>.</p>
       <h3>Five-fold error, four candidates</h3>
