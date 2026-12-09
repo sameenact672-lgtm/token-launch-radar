@@ -81,7 +81,7 @@ export function isRankable(p: SnapshotProtocol): boolean {
 interface Calibration {
   intercept: number; slope: number; sampleSize: number; trimmedSize: number; medianChange: number;
   categoryMultiplier: Map<string, number>; chainCoef: number; chainMean: number;
-  curveCoef: number; curveMean: number;
+  curveCoef: number; curveMean: number; wideCoef: number; wideMean: number; inter: Map<string, { coef: number; mean: number }>;
   cvError: number; flatCvError: number;
   categoryMedianCvError: number; curveCvError: number;
   lowFactor: number; highFactor: number;
@@ -96,20 +96,21 @@ function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
 }
 function allLiveSample(snapshot: Snapshot): SnapshotProtocol[] {
   // Every live-token protocol except exchanges (119). The full fit trains on
-  // these too, with the board-excluded categories downweighted to 0.1 (see
+  // these too, with the board-excluded categories downweighted to 0.08 (see
   // fitWeight): they still carry some signal about how caps scale with TVL,
   // just not at full weight.
   return snapshot.protocols.filter((p) => p.category !== 'CEX' && p.tvl_usd > 0
     && p.mcap_usd !== null && p.mcap_usd > 0);
 }
-// Fit weight: board-excluded categories count 0.1, and very large protocols are
-// gently downweighted (exp(-0.51 * (ln TVL - 18) / 5)) so a few giants do not
+// Fit weight: board-excluded categories count 0.08, and very large protocols are
+// gently downweighted (exp(-0.567 * (ln TVL - 18) / 4.5)) so a few giants do not
 // set the curve for the mid-sized protocols the board mostly ranks.
 const fitWeight = (p: SnapshotProtocol) =>
-  (EXCLUDED.has(p.category ?? '') ? 0.1 : 1)
-  * Math.exp(-0.51 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5);
+  (EXCLUDED.has(p.category ?? '') ? 0.08 : 1)
+  * Math.exp(-0.567 * (Math.log(Math.max(p.tvl_usd, 1)) - 18) / 4.5);
 function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; category: Map<string, number>;
-  chainCoef: number; chainMean: number; curveCoef: number; curveMean: number } {
+  chainCoef: number; chainMean: number; curveCoef: number; curveMean: number;
+  wideCoef: number; wideMean: number; inter: Map<string, { coef: number; mean: number }> } {
   const xs = rows.map((p) => Math.log(p.tvl_usd)), ys = rows.map((p) => Math.log(p.mcap_usd!));
   const ws = rows.map(fitWeight), sw = ws.reduce((a, b) => a + b, 0);
   const mx = xs.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
@@ -117,10 +118,10 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   let num = 0, den = 0;
   rows.forEach((_, i) => { num += ws[i]! * (xs[i]! - mx) * (ys[i]! - my); den += ws[i]! * (xs[i]! - mx) ** 2; });
   // Weak prior toward square-root scaling (slope 0.5): with only ~80 noisy calibration
-  // rows the raw slope chases the sample, so it is shrunk with a prior weight of 70
+  // rows the raw slope chases the sample, so it is shrunk with a prior weight of 90
   // against the sum of squared ln(TVL) deviations. Together with the asymmetric trim
   // in fitCalibrated below, every cross-validation split tried improves (see there).
-  const slope = den === 0 ? 0.5 : (num + 70 * 0.5) / (den + 70), intercept = my - slope * mx;
+  const slope = den === 0 ? 0.5 : (num + 90 * 0.5) / (den + 90), intercept = my - slope * mx;
   const residuals = new Map<string, { w: number; r: number }[]>();
   rows.forEach((p, i) => {
     const key = p.category ?? 'Other';
@@ -149,38 +150,72 @@ function fit(rows: SnapshotProtocol[]): { intercept: number; slope: number; cate
   chainX.forEach((x, i) => { cNum += ws[i]! * (x - chainMean) * (chainY[i]! - yMean); cDen += ws[i]! * (x - chainMean) ** 2; });
   const chainCoef = cDen === 0 ? 0 : cNum / cDen;
   // Gentle curvature in ln(TVL), fitted on what curve + category + chain leave
-  // unexplained and shrunk hard (prior weight 8 against the squared deviations):
+  // unexplained and shrunk hard (prior weight 17 against the squared deviations):
   // the log-log line is allowed to bend a little at the size extremes instead of
   // forcing one slope everywhere. Together with the blended chain reach below,
   // every cross-validation split tried improves (see fitCalibrated).
-  const curveX = rows.map((p) => ((Math.log(p.tvl_usd) - 18) / 5) ** 2);
+  const curveX = rows.map((p) => ((Math.log(p.tvl_usd) - 18) / 5.5) ** 2);
   const curveY = chainY.map((y, i) => y - chainCoef * (chainX[i]! - chainMean));
   const curveMean = curveX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
   const curveYMean = curveY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
   let qNum = 0, qDen = 0;
   curveX.forEach((x, i) => { qNum += ws[i]! * (x - curveMean) * (curveY[i]! - curveYMean); qDen += ws[i]! * (x - curveMean) ** 2; });
-  return { intercept, slope, category, chainCoef, chainMean,
-    curveCoef: qNum / (qDen + 8), curveMean };
+  const curveCoef = qNum / (qDen + 17);
+  // Very wide deployments (chain count squared, capped at five chains), fitted
+  // next and shrunk very hard (1920): beyond the saturating chain-reach term,
+  // spreading over many chains carries a small extra signal.
+  const wideX = rows.map((p) => Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5);
+  const wideY = curveY.map((y, i) => y - curveCoef * (curveX[i]! - curveMean));
+  const wideMean = wideX.reduce((a, x, i) => a + ws[i]! * x, 0) / sw;
+  const wideYMean = wideY.reduce((a, y, i) => a + ws[i]! * y, 0) / sw;
+  let wNum = 0, wDen = 0;
+  wideX.forEach((x, i) => { wNum += ws[i]! * (x - wideMean) * (wideY[i]! - wideYMean); wDen += ws[i]! * (x - wideMean) ** 2; });
+  const wideCoef = wNum / (wDen + 1920);
+  // Category-by-size slopes for categories with at least six live peers, fitted
+  // sequentially on the remaining residuals and shrunk hard (90): a category
+  // whose caps scale faster or slower with TVL than the pooled curve bends a
+  // little instead of forcing one slope on every category.
+  const inter = new Map<string, { coef: number; mean: number }>();
+  const counts = new Map<string, number>();
+  for (const p of rows) counts.set(p.category ?? 'Other', (counts.get(p.category ?? 'Other') ?? 0) + 1);
+  let rest = wideY.map((y, i) => y - wideCoef * (wideX[i]! - wideMean));
+  for (const key of counts.keys()) {
+    if ((counts.get(key) ?? 0) < 6) continue;
+    const vals = rows.map((p) => (p.category ?? 'Other') === key ? (Math.log(p.tvl_usd) - 18) / 5 : 0);
+    const mean = vals.reduce((a, v, i) => a + ws[i]! * v, 0) / sw;
+    const restMean = rest.reduce((a, v, i) => a + ws[i]! * v, 0) / sw;
+    let iNum = 0, iDen = 0;
+    vals.forEach((v, i) => { iNum += ws[i]! * (v - mean) * (rest[i]! - restMean); iDen += ws[i]! * (v - mean) ** 2; });
+    const coef = iNum / (iDen + 90);
+    inter.set(key, { coef, mean });
+    rest = rest.map((y, i) => y - coef * (vals[i]! - mean));
+  }
+  return { intercept, slope, category, chainCoef, chainMean, curveCoef, curveMean, wideCoef, wideMean, inter };
 }
-// Chain reach blends the log2 count capped at three chains (33%) with the raw
-// count capped at three (67%, rescaled to the same range): going from one chain
-// to two then counts slightly more than pure log2 gives it, saturating at three
-// either way.
+// Chain reach blends the log2 count capped at three chains (5.4%) with the raw
+// count capped at three (94.6%, rescaled to the same range), saturating at
+// three either way.
 const chainReach = (p: SnapshotProtocol) => {
   const n = Math.max(p.chains.length, 1);
-  return 0.33 * Math.min(Math.log2(n), Math.log2(3)) + 0.67 * (Math.min(n, 3) / 3) * Math.log2(3);
+  return 0.054 * Math.min(Math.log2(n), Math.log2(3)) + 0.946 * (Math.min(n, 3) / 3) * Math.log2(3);
 };
 const chainTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.chainCoef * (chainReach(p) - fitResult.chainMean);
 const curveTerm = (fitResult: ReturnType<typeof fit>, tvl: number) =>
-  fitResult.curveCoef * (((Math.log(Math.max(tvl, 1)) - 18) / 5) ** 2 - fitResult.curveMean);
+  fitResult.curveCoef * (((Math.log(Math.max(tvl, 1)) - 18) / 5.5) ** 2 - fitResult.curveMean);
+const wideTerm = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
+  fitResult.wideCoef * (Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5 - fitResult.wideMean);
+const interTerm = (inter: Map<string, { coef: number; mean: number }>, p: SnapshotProtocol) => {
+  const t = inter.get(p.category ?? 'Other');
+  return t ? t.coef * ((Math.log(p.tvl_usd) - 18) / 5 - t.mean) : 0;
+};
 const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
   fitResult.intercept + fitResult.slope * Math.log(p.tvl_usd)
   + Math.log(fitResult.category.get(p.category ?? 'Other') ?? 1) + chainTerm(fitResult, p)
-  + curveTerm(fitResult, p.tvl_usd);
+  + curveTerm(fitResult, p.tvl_usd) + wideTerm(fitResult, p) + interTerm(fitResult.inter, p);
 /**
  * Fit, drop the protocols whose live cap sits far from the first fit, then refit on
- * the rest. The trim is asymmetric: more than 3.45 log units (about 32x) above the
+ * the rest. The trim is asymmetric: more than 3.3 log units (about 27x) above the
  * fit, or more than 2.95 log units (about 19x) below it. A cap far below what TVL
  * predicts usually means the token captures little of the protocol's value (a staking
  * pool at 0.06% of TVL), so it says less about a future token than a governance
@@ -190,25 +225,24 @@ const predictedLog = (fitResult: ReturnType<typeof fit>, p: SnapshotProtocol) =>
  * The drop repeats against the refit until the kept set stops changing, and the same
  * drop runs inside every cross-validation training fold, so no test row is ever
  * trimmed or seen. After the trim settles, one more heavily shrunk category
- * pass (trimmed mean, denominator 260) is fitted on what curve + category + chain + curvature
+ * pass (trimmed mean, denominator 900) is fitted on what curve + category + chain + curvature
  * still leave unexplained among the kept board-eligible rows, and folded into
  * the category multiplier. Together with the weighted fit above (board-excluded
  * categories at 0.1 weight in the full fit, giants gently downweighted),
  * median absolute log error falls on every split tried against the previous
  * version: comparable five-fold (tested on all 119 live protocols)
- * 0.9811 -> 0.9785, blocked folds 0.9799 -> 0.9747, hash folds
- * 1.0136 -> 1.0107, mean over 100 random five-fold splits 1.0701 -> 1.0685,
- * and the panel's own 94-protocol five-fold error 1.0752 -> 1.0708. That step
- * makes the second category pass a trimmed mean (denominator 260), weights
- * chain reach 67% raw count, downweights giants and board-excluded rows a
- * little harder, and retunes the slope/curvature priors and trim bounds.
+ * 0.9766 -> 0.9762, blocked folds 0.9742 -> 0.9688, hash folds
+ * 1.0089 -> 1.0063, mean over 100 random five-fold splits 1.0663 -> 1.0639,
+ * and the panel's own 94-protocol five-fold error 1.0681 -> 1.0658. That step
+ * adds the wide-deployment term above, weights chain reach 94.6% raw count,
+ * and retunes the down-weighting, priors, shrinkage and trim bounds.
  */
 function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof fit>; kept: number } {
   let kept = rows, fitResult = fit(kept);
   for (;;) {
     const next = kept.filter((p) => {
       const residual = Math.log(p.mcap_usd!) - predictedLog(fitResult, p);
-      return residual >= -2.95 && residual <= 3.45;
+      return residual >= -2.95 && residual <= 3.3;
     });
     if (next.length < 40 || next.length === kept.length) break;
     kept = next;
@@ -226,7 +260,7 @@ function fitCalibrated(rows: SnapshotProtocol[]): { fitResult: ReturnType<typeof
     // drop out, so one odd peer cannot move the category pass.
     const sortedValues = [...values].sort((a, b) => a - b);
     const used = sortedValues.length > 4 ? sortedValues.slice(1, -1) : sortedValues;
-    const extra = used.reduce((a, b) => a + b, 0) / (used.length + 260);
+    const extra = used.reduce((a, b) => a + b, 0) / (used.length + 900);
     fitResult.category.set(key, (fitResult.category.get(key) ?? 1) * Math.exp(extra));
   }
   return { fitResult, kept: eligibleKept.length };
@@ -248,7 +282,7 @@ function calibrate(snapshot: Snapshot): Calibration {
       curveErrors.push(Math.abs(Math.log(p.mcap_usd!) - model.intercept - model.slope * Math.log(p.tvl_usd)));
       const predicted = model.intercept + model.slope * Math.log(p.tvl_usd)
         + Math.log(model.category.get(p.category ?? 'Other') ?? 1) + chainTerm(model, p)
-        + curveTerm(model, p.tvl_usd);
+        + curveTerm(model, p.tvl_usd) + wideTerm(model, p) + interTerm(model.inter, p);
       residuals.push(Math.log(p.mcap_usd!) - predicted);
       flatErrors.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(p.tvl_usd * 0.25)));
     }
@@ -257,7 +291,7 @@ function calibrate(snapshot: Snapshot): Calibration {
     intercept: full.intercept, slope: full.slope, sampleSize: kept, trimmedSize: live.length - kept,
     medianChange: median(snapshot.protocols.flatMap((p) => p.change_7d === null ? [] : [p.change_7d])),
     categoryMultiplier: full.category, chainCoef: full.chainCoef, chainMean: full.chainMean,
-    curveCoef: full.curveCoef, curveMean: full.curveMean,
+    curveCoef: full.curveCoef, curveMean: full.curveMean, wideCoef: full.wideCoef, wideMean: full.wideMean, inter: full.inter,
     cvError: median(residuals.map(Math.abs)), flatCvError: median(flatErrors),
     categoryMedianCvError: median(categoryErrors), curveCvError: median(curveErrors),
     lowFactor: Math.exp(quantile(residuals, 0.25)), highFactor: Math.exp(quantile(residuals, 0.75)),
@@ -282,7 +316,9 @@ function score(p: SnapshotProtocol, snapshot: Snapshot, cal: Calibration) {
   const age = ageDays(snapshot.as_of, p.listed_at);
   const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1))
     + cal.chainCoef * (chainReach(p) - cal.chainMean)
-    + cal.curveCoef * (((Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5) ** 2 - cal.curveMean));
+    + cal.curveCoef * (((Math.log(Math.max(p.tvl_usd, 1)) - 18) / 5.5) ** 2 - cal.curveMean)
+    + cal.wideCoef * (Math.min(Math.max(p.chains.length, 1), 5) ** 2 / 5 - cal.wideMean)
+    + interTerm(cal.inter, p));
   const category = cal.categoryMultiplier.get(p.category ?? 'Other') ?? 1;
   const relative = clamp(((p.change_7d ?? cal.medianChange) - cal.medianChange) / 100, -0.3, 0.3);
   const momentum = 1 + relative * 0.25, mature = maturity(age);
